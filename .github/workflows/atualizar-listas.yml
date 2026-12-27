@@ -20,12 +20,16 @@ jobs:
         with:
           ref: main
 
+      - name: Instalar TLSH
+        continue-on-error: true
+        run: python3 -m pip install --user --break-system-packages py-tlsh
+
       - name: Baixar e filtrar
         shell: python
         env:
           ABUSE_KEY: ${{ secrets.ABUSE_CH_AUTH_KEY }}
         run: |
-          import csv, os, re, sys, time, urllib.error, urllib.request
+          import csv, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
           key = os.environ.get("ABUSE_KEY", "").strip()
           if not key:
@@ -85,10 +89,54 @@ jobs:
                       found[m.group(0).lower()] = None
               return list(found)[:limit]
 
+          def tlsh_apk():
+              body = urllib.parse.urlencode({"query": "get_file_type", "file_type": "apk", "limit": 1000}).encode()
+              req = urllib.request.Request("https://mb-api.abuse.ch/api/v1/", data=body,
+                                           headers={"Auth-Key": key, "User-Agent": "manifesto-json"})
+              for attempt in range(1, 5):
+                  try:
+                      with urllib.request.urlopen(req, timeout=180) as r:
+                          reply = json.load(r)
+                      break
+                  except Exception as e:
+                      permanent = isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429
+                      if attempt == 4 or permanent:
+                          raise
+                      print(f"tlsh: tentativa {attempt} falhou ({type(e).__name__}), repetindo", flush=True)
+                      time.sleep(15 * attempt)
+              items = reply.get("data")
+              if not isinstance(items, list):
+                  items = []
+              print(f"tlsh: status {reply.get('query_status')}, {len(items)} amostras", flush=True)
+              found = {}
+              for i in items:
+                  h = str(i.get("tlsh") or "").upper()
+                  if re.fullmatch(r"T1[0-9A-F]{70}", h):
+                      found[h] = re.sub(r"[^\w.-]+", "_", str(i.get("signature") or "Android.Malware"))
+              if len(found) < 50:
+                  raise ValueError(f"apenas {len(found)} linhas")
+              # Mantem as assinaturas dos dias anteriores, ate o limite
+              if os.path.exists("tlsh.txt"):
+                  with open("tlsh.txt", encoding="utf-8") as f:
+                      for line in f:
+                          fam, _, h = line.strip().partition("|")
+                          if h:
+                              found.setdefault(h, fam)
+              lines = [f"{fam}|{h}" for h, fam in found.items()][:2000]
+              # Referencia oficial para conferir o calculo do app
+              try:
+                  import tlsh
+                  with open("manifesto.json", "rb") as f:
+                      lines.insert(0, "# ref " + tlsh.hash(f.read()))
+              except Exception as e:
+                  print(f"::warning::sem referencia TLSH: {type(e).__name__}", flush=True)
+              return lines
+
           jobs = [
               ("urlhaus.txt", urlhaus, 100),
               ("malwarebazaar.txt", lambda: hashes("mb", 1500), 100),
               ("threatfox.txt", lambda: hashes("threatfox", 800), 50),
+              ("tlsh.txt", tlsh_apk, 50),
           ]
           failed = False
           for name, build, minimum in jobs:
@@ -121,7 +169,7 @@ jobs:
           }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for f in urlhaus.txt malwarebazaar.txt threatfox.txt; do
+          for f in urlhaus.txt malwarebazaar.txt threatfox.txt tlsh.txt; do
             if [ -f "$f" ]; then run git add -f -- "$f"; fi
           done
           if git diff --cached --quiet; then

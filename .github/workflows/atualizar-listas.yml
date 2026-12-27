@@ -14,16 +14,18 @@ concurrency:
 jobs:
   atualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main
 
       - name: Baixar e filtrar
         shell: python
         env:
           ABUSE_KEY: ${{ secrets.ABUSE_CH_AUTH_KEY }}
         run: |
-          import csv, os, re, sys, urllib.error, urllib.request
+          import csv, os, re, sys, time, urllib.error, urllib.request
 
           key = os.environ.get("ABUSE_KEY", "").strip()
           if not key:
@@ -44,8 +46,17 @@ jobs:
           def fetch(api, name):
               url = f"https://{api}-api.abuse.ch/v2/files/exports/{key}/{name}"
               req = urllib.request.Request(url, headers={"User-Agent": "manifesto-json"})
-              with urllib.request.urlopen(req, timeout=180) as r:
-                  text = r.read().decode("utf-8", "replace")
+              for attempt in range(1, 5):
+                  try:
+                      with urllib.request.urlopen(req, timeout=180) as r:
+                          text = r.read().decode("utf-8", "replace")
+                      break
+                  except Exception as e:
+                      permanent = isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429
+                      if attempt == 4 or permanent:
+                          raise
+                      print(f"{api}: tentativa {attempt} falhou ({type(e).__name__}), repetindo", flush=True)
+                      time.sleep(15 * attempt)
               return [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
 
           def urlhaus():
@@ -81,14 +92,14 @@ jobs:
                       raise ValueError(f"apenas {len(lines)} linhas")
                   with open(name, "w", encoding="utf-8", newline="\n") as f:
                       f.write("\n".join(lines) + "\n")
-                  print(f"{name}: {len(lines)} linhas")
+                  print(f"{name}: {len(lines)} linhas", flush=True)
               except Exception as e:
                   failed = True
                   # Nunca imprime a URL, pois ela contem a chave
                   detail = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
                   if isinstance(e, ValueError) and "linhas" in str(e):
                       detail = str(e)
-                  print(f"::error::{name} mantido sem alteracao: {detail}")
+                  print(f"::error::{name} mantido sem alteracao: {detail}", flush=True)
           sys.exit(1 if failed else 0)
 
       - name: Publicar
@@ -101,5 +112,5 @@ jobs:
             echo "Sem mudancas"
           else
             git commit -m "Atualiza listas de ameacas"
-            git push
+            git push origin HEAD:main
           fi

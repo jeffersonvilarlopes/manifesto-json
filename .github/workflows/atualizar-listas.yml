@@ -52,6 +52,12 @@ jobs:
                           text = r.read().decode("utf-8", "replace")
                       break
                   except Exception as e:
+                      partial = getattr(e, "partial", None)
+                      if attempt == 4 and partial:
+                          # Descarta a ultima linha, que pode estar cortada
+                          text = partial.decode("utf-8", "replace").rpartition("\n")[0]
+                          print(f"::warning::{api}: download parcial aproveitado ({len(partial)} bytes)", flush=True)
+                          break
                       permanent = isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429
                       if attempt == 4 or permanent:
                           raise
@@ -105,12 +111,22 @@ jobs:
       - name: Publicar
         if: ${{ !cancelled() }}
         run: |
+          run() {
+            if ! out=$("$@" 2>&1); then
+              echo "$out"
+              echo "::error::Publicar falhou em '$1 $2': $(echo "$out" | tr '\r\n' '  ')"
+              exit 1
+            fi
+            echo "$out"
+          }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- urlhaus.txt malwarebazaar.txt threatfox.txt
+          for f in urlhaus.txt malwarebazaar.txt threatfox.txt; do
+            if [ -f "$f" ]; then run git add -f -- "$f"; fi
+          done
           if git diff --cached --quiet; then
             echo "Sem mudancas"
           else
-            git commit -m "Atualiza listas de ameacas"
-            git push origin HEAD:main
+            run git commit -m "Atualiza listas de ameacas"
+            run git push origin HEAD:main
           fi
